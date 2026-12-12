@@ -314,16 +314,50 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
         }
         const check = infos.map(buildSchemaCheck).join('\n');
         if (await this.#tryExecute(check)) {
+            await this.#cleanupExpired(tables);
             return true;
         }
         try {
             for (const info of infos) {
                 await this.#prepareTable(info);
             }
+            await this.#cleanupExpired(tables);
             return true;
         } catch (error) {
             this._saveLog('ensureSchema: не удалось подготовить таблицы', error);
             return false;
+        }
+    }
+
+    /**
+     * Удаляет строки, срок которых истёк по `table.ttl`.
+     *
+     * TTL YDB задаётся на колонке даты/времени, а поле-время схемы umbot хранит
+     * ISO-строку: лексикографическое сравнение для неё совпадает с хронологическим.
+     * Поэтому очистка выполняется при подготовке схемы, после подключения.
+     * Сбой очистки не отменяет подготовку схемы — это обслуживание, а не DDL.
+     * @param tables Описания таблиц, среди которых могут быть таблицы со сроком жизни
+     */
+    async #cleanupExpired(tables: readonly IDbTableSchema[]): Promise<void> {
+        for (const table of tables) {
+            const ttl = table.ttl;
+            if (!ttl) {
+                continue;
+            }
+            try {
+                const cutoff = new Date(Date.now() - ttl.seconds * 1000).toISOString();
+                const statement = buildDelete(
+                    table.tableName,
+                    { [ttl.field]: { $lt: cutoff } },
+                    { table: this.#tables.get(table.tableName) },
+                );
+                await this.#execute(statement, { write: true });
+            } catch (error) {
+                this._appContext?.logWarn(
+                    `YDB: ensureSchema: не удалось удалить устаревшие строки таблицы "${table.tableName}"`,
+                    { error },
+                );
+            }
         }
     }
 
