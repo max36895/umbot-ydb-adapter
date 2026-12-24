@@ -41,6 +41,8 @@ const DEFAULT_QUERY_TIMEOUT = 5000;
 // Создание таблицы или индекса в serverless YDB может идти дольше обычного запроса
 const MIN_DDL_TIMEOUT = 30000;
 const CONNECTION_STRING_ENV = 'YDB_CONNECTION_STRING';
+// Статус YDB «нарушено предусловие»: INSERT в строку с существующим ключом
+const YDB_KEY_CONFLICT_CODE = 400120;
 
 /**
  * Способ авторизации в YDB.
@@ -258,7 +260,7 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
                     : query(driver, { poolOptions: { maxSize: options.poolSize } });
             this.#driver = driver;
             this.#sql = sql;
-            const databaseInfo = (this._appContext.database.databaseInfo ??= {});
+            const databaseInfo = (this.databaseInfo ??= {});
             databaseInfo.driver = driver;
             databaseInfo.sql = sql;
             this._appContext.log('YDB: подключение установлено');
@@ -363,17 +365,34 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
 
     /**
      * Создаёт таблицу, если её нет, и добавляет недостающие колонки и индексы.
+     *
+     * Устойчив к параллельному старту инстансов: если DDL упал из-за того, что
+     * колонку или индекс уже создал соседний процесс, наличие проверяется повторно.
      */
     async #prepareTable(info: IYdbTableInfo): Promise<void> {
         await this.#executeDdl(buildCreateTable(info));
         for (const [column, type] of info.columns) {
-            if (!(await this.#tryExecute(buildColumnCheck(info.tableName, column)))) {
+            if (await this.#tryExecute(buildColumnCheck(info.tableName, column))) {
+                continue;
+            }
+            try {
                 await this.#executeDdl(buildAddColumn(info.tableName, column, type));
+            } catch (error) {
+                if (!(await this.#tryExecute(buildColumnCheck(info.tableName, column)))) {
+                    throw error;
+                }
             }
         }
         for (const index of info.indexes) {
-            if (!(await this.#tryExecute(buildIndexCheck(info.tableName, index)))) {
+            if (await this.#tryExecute(buildIndexCheck(info.tableName, index))) {
+                continue;
+            }
+            try {
                 await this.#executeDdl(buildAddIndex(info.tableName, index));
+            } catch (error) {
+                if (!(await this.#tryExecute(buildIndexCheck(info.tableName, index)))) {
+                    throw error;
+                }
             }
         }
     }
@@ -478,6 +497,7 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
      * Добавляет запись (INSERT). Занятый ключ YDB отклоняет — вернётся false, запись не
      * перезаписывается (как у SQL-адаптеров). SDK повторяет запрос после временной ошибки сети;
      * если первая попытка всё же записала строку, повтор получит «ключ занят» и вернёт false.
+     * Прочие сбои вставки завершают базовый `save()` через `insertFailed()` без повторной выборки.
      * @param insertData Запрос с данными в `data`
      * @returns true при успехе, false — ключ занят или ошибка базы (в логе)
      */
@@ -491,8 +511,14 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
             await this.#execute(statement, { write: true });
             return true;
         } catch (error) {
+            if (isKeyConflict(error)) {
+                this._saveLog(
+                    `Ключ записи в таблице "${insertData.tableName}" уже занят — вставка отклонена.`,
+                );
+                return false;
+            }
             this._saveLog(`Ошибка записи в таблицу "${insertData.tableName}"`, error);
-            return false;
+            return this.insertFailed(insertData);
         }
     }
 
@@ -622,7 +648,7 @@ export class YdbAdapter extends BaseDbAdapter<IYdbDbInfo> {
         const sql = this.#sql;
         this.#driver = undefined;
         this.#sql = undefined;
-        const databaseInfo = this._appContext?.database?.databaseInfo;
+        const databaseInfo = this.databaseInfo;
         if (databaseInfo) {
             delete databaseInfo.driver;
             delete databaseInfo.sql;
@@ -655,4 +681,20 @@ function getErrorMessage(error: unknown): string {
         return error.message;
     }
     return String(error);
+}
+
+/**
+ * Признак занятого ключа: YDB отклоняет INSERT в существующую строку статусом
+ * PRECONDITION_FAILED. Это не сбой вставки — базовый `save()` перечитает строку и обновит её.
+ * @param error Ошибка драйвера
+ */
+function isKeyConflict(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+        return false;
+    }
+    if ((error as { code?: unknown }).code === YDB_KEY_CONFLICT_CODE) {
+        return true;
+    }
+    const message = (error as { message?: unknown }).message;
+    return typeof message === 'string' && /row .*already exists|PRECONDITION_FAILED/i.test(message);
 }

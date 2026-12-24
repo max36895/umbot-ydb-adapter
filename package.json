@@ -51,7 +51,7 @@
         "deploy": "npm run build && npm publish"
     },
     "engines": {
-        "node": ">=20.19.0"
+        "node": ">=20.20.2"
     },
     "files": [
         "dist",

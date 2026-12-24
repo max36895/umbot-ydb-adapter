@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/umbot-ydb-adapter.svg)](https://www.npmjs.com/package/umbot-ydb-adapter)
 [![npm downloads](https://img.shields.io/npm/dm/umbot-ydb-adapter.svg)](https://www.npmjs.com/package/umbot-ydb-adapter)
 [![license](https://img.shields.io/npm/l/umbot-ydb-adapter.svg)](https://github.com/max36895/umbot-ydb-adapter/blob/main/LICENSE.md)
-[![umbot](https://img.shields.io/badge/umbot-adapter-blue)](https://github.com/max36895/universal_bot-ts)
+[![umbot ^3.2](https://img.shields.io/badge/umbot-%5E3.2-blue)](https://www.npmjs.com/package/umbot)
 
 > YDB (Yandex Database) storage adapter for the [umbot](https://github.com/max36895/universal_bot-ts) bot framework:
 > Alice skills and chat bots in Yandex Cloud Functions without a separate database server.
@@ -35,7 +35,7 @@ YDB в режиме Serverless оплачивается за запросы, и�
 
 ## Требования
 
-- Node.js `>= 20.19.0`
+- Node.js `>= 20.20.2`
 - `umbot >= 3.2.0` (peer-зависимость; `IDbTableSchema.ttl` и `DocumentTokens` появились в 3.2.0)
 
 ## Установка
@@ -272,7 +272,7 @@ const stats = await new UsersData(appContext).query(async (sql) => {
 - **Вставка — `INSERT`.** `add()` с занятым ключом возвращает `false` и не перезаписывает запись, как у SQL-адаптеров;
   для изменения записи используйте `update()` или `save()`. SDK повторяет вставку после временной ошибки сети: если
   первая попытка всё же записала строку, повтор получит «ключ занят», и `add()` вернёт `false` (с ошибкой в логе),
-  хотя запись сохранена.
+  хотя запись сохранена. Прочие сбои вставки завершают `save()` без повторного чтения (`insertFailed()`).
 - **Запись — в Serializable-транзакции**: так YDB требует для таблиц со вторичными индексами.
 - **`UPDATE` не меняет колонки ключа**: YDB этого не позволяет, а модель umbot передаёт `platform` и в данных, и в
   условии.

@@ -120,7 +120,7 @@ jest.mock('@ydbjs/auth/static', () => ({
 
 import { DB_TABLES_SCHEMA, UsersData } from 'umbot';
 import { DbMessageHistoryStore, MESSAGE_HISTORY_TABLE } from 'umbot/extPlugins';
-import type { AppContext, IAppDB, IQuery } from 'umbot';
+import type { AppContext, IAppDB, IDbTableSchema, IQuery } from 'umbot';
 import type { CredentialsProvider } from '@ydbjs/auth';
 import { YdbAdapter } from '../src';
 import type { IYdbAdapterConfig, IYdbOptions, IYdbTableDefinition, TYdbCredentials } from '../src';
@@ -130,6 +130,7 @@ const CS = 'grpcs://ydb.serverless.yandexcloud.net:2135/?database=%2Fru-central1
 interface IMockContext {
     appConfig: { db?: IAppDB };
     database: { adapter?: unknown; databaseInfo: Record<string, unknown> };
+    databaseLifecycle: { register: jest.Mock; detach: jest.Mock; close: jest.Mock };
     log: jest.Mock;
     logError: jest.Mock;
     logWarn: jest.Mock;
@@ -188,6 +189,11 @@ beforeEach(() => {
     ctx = {
         appConfig: {},
         database: { databaseInfo: {} },
+        databaseLifecycle: {
+            register: jest.fn(),
+            detach: jest.fn(),
+            close: jest.fn(),
+        },
         log: jest.fn(),
         logError: jest.fn(),
         logWarn: jest.fn(),
@@ -438,6 +444,34 @@ describe('_insert / _update / _remove', () => {
         expect(await adapter.insert(query('Custom', { data: { a: 1 } }))).toBe(false);
     });
 
+    it('сбой вставки не вызывает повторное чтение (insertFailed)', async () => {
+        await connected();
+        mockState.handler = () => {
+            throw new Error('fail');
+        };
+        const selectSpy = jest.spyOn(adapter, '_select');
+        expect(
+            await adapter.save(query('Custom', { query: { id: '1' }, data: { a: 1 } }), true),
+        ).toBe(false);
+        expect(selectSpy).not.toHaveBeenCalled();
+    });
+
+    it('занятый ключ (PRECONDITION_FAILED) — false с повторным чтением, а не insertFailed', async () => {
+        await connected();
+        mockState.handler = () => {
+            throw Object.assign(new Error('PRECONDITION_FAILED'), { code: 400120 });
+        };
+        const selectSpy = jest.spyOn(adapter, '_select').mockResolvedValue({ status: false });
+        expect(
+            await adapter.save(query('Custom', { query: { id: '1' }, data: { a: 1 } }), true),
+        ).toBe(false);
+        expect(selectSpy).toHaveBeenCalled();
+        expect(ctx.logError).toHaveBeenCalledWith(
+            expect.stringContaining('Ключ записи в таблице "Custom" уже занят'),
+            {},
+        );
+    });
+
     it('_update: меняет только не-ключевые колонки', async () => {
         await connected();
         const ok = await adapter.update(
@@ -598,6 +632,80 @@ describe('ensureSchema', () => {
             'YDB: ensureSchema: не удалось подготовить таблицы: ACCESS_DENIED',
             expect.anything(),
         );
+    });
+
+    it('параллельный старт: колонку и индекс уже добавил другой инстанс', async () => {
+        await connected();
+        let columnAdded = false;
+        let indexAdded = false;
+        mockState.handler = (text) => {
+            if (text.startsWith('SELECT') && text.endsWith('LIMIT 0;')) {
+                throw new Error('not found'); // общий запрос-проверка схемы
+            }
+            if (text === 'SELECT `userId` FROM `Race` LIMIT 0') {
+                if (!columnAdded) {
+                    throw new Error('not found');
+                }
+                return [];
+            }
+            if (text === 'SELECT `userId` FROM `Race` VIEW `idx_userId` LIMIT 0') {
+                if (!indexAdded) {
+                    throw new Error('not found');
+                }
+                return [];
+            }
+            if (text.startsWith('ALTER TABLE') && text.includes('ADD COLUMN')) {
+                columnAdded = true;
+                throw new Error('already exists'); // DDL выполнил соседний инстанс
+            }
+            if (text.startsWith('ALTER TABLE') && text.includes('ADD INDEX')) {
+                indexAdded = true;
+                throw new Error('already exists');
+            }
+            return [];
+        };
+        const table: IDbTableSchema = {
+            tableName: 'Race',
+            primaryKeyName: 'id',
+            uniqueKeys: [],
+            fields: {
+                id: { type: 'string', maxLength: 20 },
+                userId: { type: 'string', maxLength: 20 },
+            },
+            indexes: [['userId']],
+        };
+        expect(await adapter.ensureSchema([table])).toBe(true);
+        const ddl = mockState.executed
+            .map((entry) => entry.text)
+            .filter((text) => text.startsWith('ALTER TABLE'));
+        expect(ddl).toEqual([
+            'ALTER TABLE `Race` ADD COLUMN `userId` Utf8',
+            'ALTER TABLE `Race` ADD INDEX `idx_userId` GLOBAL SYNC ON (`userId`)',
+        ]);
+    });
+
+    it('смена адаптера: destroy старого не стирает databaseInfo нового', async () => {
+        const first = new YdbAdapter({
+            host: 'grpcs://ydb.serverless.yandexcloud.net:2135',
+            database: '/db',
+        });
+        first.init(ctx as unknown as AppContext);
+        expect(await first.connect()).toBe(true);
+        const oldInfo = ctx.database.databaseInfo;
+        expect(oldInfo.driver).toBeDefined();
+
+        const second = new YdbAdapter({
+            host: 'grpcs://ydb.serverless.yandexcloud.net:2135',
+            database: '/db',
+        });
+        second.init(ctx as unknown as AppContext);
+        expect(await second.connect()).toBe(true);
+        const newInfo = ctx.database.databaseInfo;
+
+        await first.destroy();
+        expect(oldInfo.driver).toBeUndefined();
+        expect(newInfo.driver).toBeDefined();
+        await second.destroy();
     });
 
     it('ensureSchema: false — без запросов к базе', async () => {
