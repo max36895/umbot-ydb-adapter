@@ -20,12 +20,35 @@ jobs:
                 node: ['20.19.0', '22', '24']
         steps:
             - uses: actions/checkout@v4
+              with:
+                  path: adapter
+            # Адаптер требует ещё не опубликованный umbot ^3.2.0: до релиза CI
+            # собирает соседний checkout и подставляет его только на время прогона.
+            - uses: actions/checkout@v4
+              with:
+                  repository: max36895/universal_bot-ts
+                  ref: v-3.2.0
+                  path: universal_bot-ts
             - uses: actions/setup-node@v4
               with:
                   node-version: ${{ matrix.node }}
-            - run: npm install
+            - name: Build umbot
+              working-directory: universal_bot-ts
+              run: npm install && npm run build
+            - name: Install dependencies
+              working-directory: adapter
+              run: |
+                  if npm view umbot@3.2.0 version >/dev/null 2>&1; then
+                    npm install
+                  else
+                    npm install --no-save umbot@file:../universal_bot-ts
+                  fi
             - run: npm run check
+              working-directory: adapter
             - run: npm run build
+              working-directory: adapter
             - run: npm test
+              working-directory: adapter
             # Пакет должен загружаться через require() на каждой поддерживаемой версии Node
             - run: node -e "const { YdbAdapter } = require('./dist'); new YdbAdapter();"
+              working-directory: adapter

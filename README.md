@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/umbot-ydb-adapter.svg)](https://www.npmjs.com/package/umbot-ydb-adapter)
 [![npm downloads](https://img.shields.io/npm/dm/umbot-ydb-adapter.svg)](https://www.npmjs.com/package/umbot-ydb-adapter)
 [![license](https://img.shields.io/npm/l/umbot-ydb-adapter.svg)](https://github.com/max36895/umbot-ydb-adapter/blob/main/LICENSE.md)
-[![umbot](https://img.shields.io/badge/umbot-adapter-blue)](https://github.com/max36895/universal_bot-ts)
+[![umbot ^3.2](https://img.shields.io/badge/umbot-%5E3.2-blue)](https://www.npmjs.com/package/umbot)
 
 > YDB (Yandex Database) storage adapter for the [umbot](https://github.com/max36895/universal_bot-ts) bot framework:
 > Alice skills and chat bots in Yandex Cloud Functions without a separate database server.
@@ -35,8 +35,8 @@ YDB в режиме Serverless оплачивается за запросы, и�
 
 ## Требования
 
-- Node.js `>= 20.19.0`
-- `umbot >= 3.1.4` (peer-зависимость)
+- Node.js `>= 20.20.2`
+- `umbot >= 3.2.0` (peer-зависимость; `IDbTableSchema.ttl` и `DocumentTokens` появились в 3.2.0)
 
 ## Установка
 
@@ -174,17 +174,27 @@ Yandex Lockbox.
 
 Создавать вручную не нужно: после подключения umbot вызывает `ensureSchema`, и адаптер создаёт недостающее.
 
-| Таблица       | Первичный ключ       | Индекс                                    |
-| ------------- | -------------------- | ----------------------------------------- |
-| `UsersData`   | `(userId, platform)` | —                                         |
-| `ImageTokens` | `imageToken`         | `idx_platform_path` по `(platform, path)` |
-| `SoundTokens` | `soundToken`         | `idx_platform_path` по `(platform, path)` |
+| Таблица          | Первичный ключ       | Индекс                                    | Примечание                    |
+| ---------------- | -------------------- | ----------------------------------------- | ----------------------------- |
+| `UsersData`      | `(userId, platform)` | —                                         | —                             |
+| `ImageTokens`    | `imageToken`         | `idx_platform_path` по `(platform, path)` | —                             |
+| `SoundTokens`    | `soundToken`         | `idx_platform_path` по `(platform, path)` | —                             |
+| `DocumentTokens` | `id`                 | —                                         | Просроченные строки удаляются |
 
 Все колонки — `Utf8`, колонки ключа — `NOT NULL`. Индексы синхронные (`GLOBAL SYNC`): токен, сохранённый через
 `INSERT`, сразу находится поиском по пути. YDB использует вторичный индекс только при явном `VIEW`, поэтому адаптер
 сам добавляет `VIEW idx_platform_path` в поиск токена по `(platform, path)`.
 
 Если таблица уже есть, адаптер добавляет недостающие колонки и индексы, но не меняет и не удаляет существующие.
+
+`DocumentTokens` (umbot 3.2) кэширует загруженные документы для `sendDocument()`. TTL YDB задаётся на колонке
+даты/времени, а `expiresAt` в схеме umbot — ISO-строка (`Utf8`), поэтому при каждом `ensureSchema` адаптер удаляет
+строки с истёкшим `expiresAt` (сравнение ISO-строк лексикографическое). То же правило действует для таблиц
+приложения, описанных через `IDbTableSchema.ttl`; сбой очистки пишется в `warn.log` и не отменяет подготовку схемы.
+
+`MessageHistory` (история сообщений umbot 3.2) не входит в `DB_TABLES_SCHEMA`: `DbMessageHistoryStore` создаёт её
+лениво через `ensureSchema([MESSAGE_HISTORY_TABLE])` при первом сообщении. Повторный вызов с одной таблицей
+сохраняет описания, полученные ранее: типы колонок встроенных таблиц не теряются.
 
 ### Свои таблицы
 
@@ -262,7 +272,7 @@ const stats = await new UsersData(appContext).query(async (sql) => {
 - **Вставка — `INSERT`.** `add()` с занятым ключом возвращает `false` и не перезаписывает запись, как у SQL-адаптеров;
   для изменения записи используйте `update()` или `save()`. SDK повторяет вставку после временной ошибки сети: если
   первая попытка всё же записала строку, повтор получит «ключ занят», и `add()` вернёт `false` (с ошибкой в логе),
-  хотя запись сохранена.
+  хотя запись сохранена. Прочие сбои вставки завершают `save()` без повторного чтения (`insertFailed()`).
 - **Запись — в Serializable-транзакции**: так YDB требует для таблиц со вторичными индексами.
 - **`UPDATE` не меняет колонки ключа**: YDB этого не позволяет, а модель umbot передаёт `platform` и в данных, и в
   условии.
